@@ -168,11 +168,13 @@ def daff_encoding(xy, k_pairs=DAFF_K_PAIRS):
 
 @jax.jit
 def forward(xy, params):
+    """MLP sem termos de viés (bias): com DAFF + tanh(0) = 0, garante
+    u_theta|_dOmega = 0 por construção (hard constraint)."""
     x = daff_encoding(xy)
     *hidden, output = params
     for layer in hidden:
-        x = activation_function(x @ layer['W'] + layer['B'])
-    return x @ output['W'] + output['B']
+        x = activation_function(x @ layer['W'])
+    return x @ output['W']
 
 
 def u_net(x, y, params):
@@ -226,18 +228,17 @@ def print_boundary_losses(params, xy_x0, xy_x1, xy_y0, xy_y1):
 
 
 @jax.jit
-def loss_function(params, xy_interior, xy_x0, xy_x1, xy_y0, xy_y1):
-    return (loss_function_interior(params, xy_interior) +
-            loss_bc_x0(params, xy_x0) + loss_bc_x1(params, xy_x1) +
-            loss_bc_y0(params, xy_y0) + loss_bc_y1(params, xy_y1))
+def loss_function(params, xy_interior):
+    """Objetivo único: apenas o resíduo no interior (hard BC via DAFF sem bias + tanh)."""
+    return loss_function_interior(params, xy_interior)
 
 
 grad_loss = jax.jit(jax.grad(loss_function, 0))
 
 
 @jax.jit
-def update(opt_state, params, xy_interior, xy_x0, xy_x1, xy_y0, xy_y1):
-    grads = grad_loss(params, xy_interior, xy_x0, xy_x1, xy_y0, xy_y1)
+def update(opt_state, params, xy_interior):
+    grads = grad_loss(params, xy_interior)
     updates, opt_state = optimizer.update(grads, opt_state)
     params = optax.apply_updates(params, updates)
     return opt_state, params
@@ -300,27 +301,25 @@ for arch in architectures:
     U_nn_final = None
     params_final_flat = None
 
-    # Configuração do descompactador (unflatten_fn) para a arquitetura atual (com entrada DAFF)
+    # Configuração do descompactador (unflatten_fn) para a arquitetura atual (DAFF sem bias)
     initializer = jax.nn.initializers.glorot_normal()
     dummy_key = jax.random.split(main_key, len(layer_dims) - 1)
     dummy_params = []
     for k, lin, lout in zip(dummy_key, layer_dims[:-1], layer_dims[1:]):
-        dummy_params.append({'W': jnp.zeros((lin, lout), dtype=jnp.float64),
-                             'B': jnp.zeros((1, lout), dtype=jnp.float64)})
+        dummy_params.append({'W': jnp.zeros((lin, lout), dtype=jnp.float64)})
 
     _, unflatten_fn = jax.flatten_util.ravel_pytree(dummy_params)
 
     @jax.jit
-    def objective_lbfgs(p_flat, xy_interior, xy_x0, xy_x1, xy_y0, xy_y1):
-        return loss_function(unflatten_fn(p_flat), xy_interior, xy_x0, xy_x1, xy_y0, xy_y1)
+    def objective_lbfgs(p_flat, xy_interior):
+        return loss_function(unflatten_fn(p_flat), xy_interior)
 
     lbfgs = jaxopt.LBFGS(fun=objective_lbfgs, maxiter=lbfgs_maxiter, history_size=200, tol=1e-12)
 
-    # Captura o erro L2, MSE do interior e perdas de contorno a cada eval_freq passos de L-BFGS
+    # Captura o erro L2, MSE do interior e verificação das perdas de contorno a cada eval_freq passos de L-BFGS
     @jax.jit
     def lbfgs_segment_with_trajectory(p_flat, xy_interior, xy_x0, xy_x1, xy_y0, xy_y1):
-        init_state = lbfgs.init_state(p_flat, xy_interior=xy_interior, xy_x0=xy_x0,
-                                       xy_x1=xy_x1, xy_y0=xy_y0, xy_y1=xy_y1)
+        init_state = lbfgs.init_state(p_flat, xy_interior=xy_interior)
 
         num_blocks = lbfgs_maxiter // eval_freq
 
@@ -329,8 +328,7 @@ for arch in architectures:
 
             def inner_step(i, val):
                 p_in, state_in = val
-                p_out, state_out = lbfgs.update(p_in, state_in, xy_interior=xy_interior,
-                                                 xy_x0=xy_x0, xy_x1=xy_x1, xy_y0=xy_y0, xy_y1=xy_y1)
+                p_out, state_out = lbfgs.update(p_in, state_in, xy_interior=xy_interior)
                 return p_out, state_out
 
             p_next, state_next = jax.lax.fori_loop(0, eval_freq, inner_step, (p, state))
@@ -339,7 +337,7 @@ for arch in architectures:
             u_nn_step = forward(xy_points_gt, params_).flatten()
             l2_err = jnp.linalg.norm(u_nn_step - U_true_flat) / jnp.linalg.norm(U_true_flat)
 
-            # MSE residual do interior (EDP) e de cada condicao de contorno
+            # MSE residual do interior (EDP) e de cada condicao de contorno (apenas monitoramento)
             interior_mse = loss_function_interior(params_, xy_interior)
             bc_x0, bc_x1, bc_y0, bc_y1 = compute_boundary_losses(params_, xy_x0, xy_x1, xy_y0, xy_y1)
 
@@ -356,14 +354,13 @@ for arch in architectures:
     for run in range(num_runs):
         print(f"\n--- Run {run + 1}/{num_runs} ---")
 
-        # 1. Inicializar parâmetros com semente única
+        # 1. Inicializar parâmetros com semente única (sem bias)
         run_key = jax.random.fold_in(main_key, run)
         layer_keys = jax.random.split(run_key, len(layer_dims) - 1)
         params = []
         for k, lin, lout in zip(layer_keys, layer_dims[:-1], layer_dims[1:]):
             W = initializer(k, (lin, lout), jnp.float64)
-            B = initializer(k, (1, lout), dtype=jnp.float64)
-            params.append({'W': W, 'B': B})
+            params.append({'W': W})
 
         opt_state = optimizer.init(params)
 
@@ -375,18 +372,18 @@ for arch in architectures:
         adam_bc_y0_traj_run = []
         adam_bc_y1_traj_run = []
 
-        # 2. Treinamento Adam
+        # 2. Treinamento Adam (objetivo único no interior)
         t_start_adam = time.perf_counter()
         for e in range(epochs_adam):
             xy_int, x0, x1, y0, y1 = generate_lhs_points(N_f, N_g)
-            opt_state, params = update(opt_state, params, xy_int, x0, x1, y0, y1)
+            opt_state, params = update(opt_state, params, xy_int)
 
             if (e + 1) % eval_freq == 0:
                 u_nn_step = forward(xy_points_gt, params).flatten()
                 l2_err_step = jnp.linalg.norm(u_nn_step - U_true_flat) / jnp.linalg.norm(U_true_flat)
                 interior_mse_step = loss_function_interior(params, xy_int)
                 bc_x0_step, bc_x1_step, bc_y0_step, bc_y1_step = compute_boundary_losses(params, x0, x1, y0, y1)
-                loss_step = interior_mse_step + bc_x0_step + bc_x1_step + bc_y0_step + bc_y1_step
+                loss_step = interior_mse_step
                 adam_loss_traj_run.append(float(loss_step))
                 adam_l2_traj_run.append(float(l2_err_step))
                 adam_interior_mse_traj_run.append(float(interior_mse_step))
@@ -400,7 +397,7 @@ for arch in architectures:
 
         # Avaliar loss final do adam para logs
         xy_int, x0, x1, y0, y1 = generate_lhs_points(N_f, N_g)
-        loss_adam = loss_function(params, xy_int, x0, x1, y0, y1).block_until_ready()
+        loss_adam = loss_function(params, xy_int).block_until_ready()
         print(f"Adam concluído em {t_adam:.2f}s | Loss: {loss_adam:.8e}")
 
         all_adam_loss_trajectories.append(np.asarray(adam_loss_traj_run))
@@ -411,7 +408,7 @@ for arch in architectures:
         adam_bc_y0_runs.append(np.asarray(adam_bc_y0_traj_run))
         adam_bc_y1_runs.append(np.asarray(adam_bc_y1_traj_run))
 
-        # 3. Refinamento L-BFGS
+        # 3. Refinamento L-BFGS (objetivo único no interior)
         params_flat, _ = jax.flatten_util.ravel_pytree(params)
 
         xy_int_lbfgs, x0_lbfgs, x1_lbfgs, y0_lbfgs, y1_lbfgs = generate_lhs_points(N_f, N_g)
@@ -427,7 +424,7 @@ for arch in architectures:
         acc_train_lbfgs += t_lbfgs
 
         params = unflatten_fn(params_flat).copy()
-        loss_lbfgs = loss_function(params, xy_int_lbfgs, x0_lbfgs, x1_lbfgs, y0_lbfgs, y1_lbfgs).block_until_ready()
+        loss_lbfgs = loss_function(params, xy_int_lbfgs).block_until_ready()
         print(f"L-BFGS concluído em {t_lbfgs:.2f}s | Loss: {loss_lbfgs:.8e}")
 
         loss_trajectory_run = np.asarray(loss_traj_run)

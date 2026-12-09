@@ -22,8 +22,10 @@ Extensao direta de vpinn_2d_poisson.py e vpinn_1d_poisson_high_freq_daff.py:
       tensorial v_{kl}(x, y) = v_k(x) v_l(y), que se anula em TODA a
       fronteira do quadrado (0, 1)^2;
     - condicoes de contorno de Dirichlet homogeneas (u = 0) nas 4 arestas
-      impostas via penalidade L_b com N_G_BOUNDARY pontos por aresta
-      amostrados por LHS e mantidos fixos durante a otimizacao L-BFGS de cada run;
+      impostas de forma hard pela arquitetura (DAFF sem termos de vies + tanh),
+      eliminando a penalidade de fronteira L_b da funcao objetivo (objetivo unico);
+      pontos de contorno (N_G_BOUNDARY por aresta) sao mantidos apenas para
+      monitoramento/auditoria;
     - quadratura de Gauss-Legendre tensorial em (0, 1)^2;
     - otimizacao por L-BFGS (jaxopt.LBFGS) em dois niveis (fori_loop de
       EVAL_FREQ passos dentro de um lax.scan de NUM_STEPS // EVAL_FREQ blocos).
@@ -72,7 +74,9 @@ NEURONS_PER_LAYER = [264, 512]
 # Nao usada para treinar (L-BFGS nao tem taxa de aprendizagem fixa);
 # mantida apenas para preservar a estrutura do JSON de saida ("dados_...").
 LEARNING_RATE = 1e-3
-TAU_VPINN = 0.1
+# Peso da penalidade de contorno: 0.0 pois a condicao de contorno e' imposta
+# de forma hard via DAFF sem bias + tanh (mantido apenas no JSON de saida).
+TAU_VPINN = 0.0
 
 LBFGS_HISTORY_SIZE = 200
 LBFGS_TOL = 1e-12
@@ -230,14 +234,14 @@ def daff_encoding(xy, k_pairs=DAFF_K_PAIRS):
 
 
 def init_mlp_params(key, widths, dtype=jnp.float64):
-    """widths = [n_in, n_hidden_1, ..., n_hidden_L, n_out]."""
+    """widths = [n_in, n_hidden_1, ..., n_hidden_L, n_out], sem termos de vies
+    (bias) para garantir u|_dOmega = 0 de forma hard via DAFF + tanh."""
     initializer = jax.nn.initializers.glorot_normal()
     keys = random.split(key, len(widths) - 1)
     params = []
     for k, lin, lout in zip(keys, widths[:-1], widths[1:]):
         W = initializer(k, (lin, lout), dtype)
-        B = initializer(k, (1, lout), dtype)
-        params.append({"W": W, "B": B})
+        params.append({"W": W})
     return params
 
 
@@ -247,8 +251,8 @@ def forward(xy, params):
     x = daff_encoding(xy)
     *hidden, output = params
     for layer in hidden:
-        x = activation_function(x @ layer["W"] + layer["B"])
-    return x @ output["W"] + output["B"]
+        x = activation_function(x @ layer["W"])
+    return x @ output["W"]
 
 
 def u_scalar(x, y, params):
@@ -320,20 +324,16 @@ def compute_R2(params, xy_quad_flat, W_flat, Vx2D_flat, Vy2D_flat):
             - jnp.einsum("q,q,qk->k", W_flat, uy_vals, Vy2D_flat))
 
 
-def vpinn_loss_R1(params, xy_quad_flat, W_flat, V2D_flat, F, tau,
-                   xy_x0, xy_x1, xy_y0, xy_y1):
+def vpinn_loss_R1(params, xy_quad_flat, W_flat, V2D_flat, F):
+    """Objetivo único (sem L_b): hard BC garantida por DAFF sem bias + tanh."""
     R = compute_R1(params, xy_quad_flat, W_flat, V2D_flat)
-    L_R = jnp.mean((R - F) ** 2)
-    L_b = boundary_loss(params, xy_x0, xy_x1, xy_y0, xy_y1)
-    return L_R + tau * L_b
+    return jnp.mean((R - F) ** 2)
 
 
-def vpinn_loss_R2(params, xy_quad_flat, W_flat, Vx2D_flat, Vy2D_flat, F, tau,
-                   xy_x0, xy_x1, xy_y0, xy_y1):
+def vpinn_loss_R2(params, xy_quad_flat, W_flat, Vx2D_flat, Vy2D_flat, F):
+    """Objetivo único (sem L_b): hard BC garantida por DAFF sem bias + tanh."""
     R = compute_R2(params, xy_quad_flat, W_flat, Vx2D_flat, Vy2D_flat)
-    L_R = jnp.mean((R - F) ** 2)
-    L_b = boundary_loss(params, xy_x0, xy_x1, xy_y0, xy_y1)
-    return L_R + tau * L_b
+    return jnp.mean((R - F) ** 2)
 
 
 def print_boundary_losses(params, xy_x0, xy_x1, xy_y0, xy_y1, L_R_value=None):
@@ -502,13 +502,11 @@ for L in HIDDEN_LAYER_CONFIGS:
 
                 if method_tag == "R1":
                     loss_fn_run = lambda p: vpinn_loss_R1(
-                        p, XY_QUAD_FLAT, W_FLAT, V2D_flat, F_2D, TAU_VPINN,
-                        xy_x0, xy_x1, xy_y0, xy_y1
+                        p, XY_QUAD_FLAT, W_FLAT, V2D_flat, F_2D
                     )
                 else:
                     loss_fn_run = lambda p: vpinn_loss_R2(
-                        p, XY_QUAD_FLAT, W_FLAT, Vx2D_flat, Vy2D_flat, F_2D, TAU_VPINN,
-                        xy_x0, xy_x1, xy_y0, xy_y1
+                        p, XY_QUAD_FLAT, W_FLAT, Vx2D_flat, Vy2D_flat, F_2D
                     )
 
                 t0 = time.perf_counter()
