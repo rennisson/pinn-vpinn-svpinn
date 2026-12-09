@@ -42,8 +42,8 @@ activation_function = jax.nn.tanh
 a = 75
 
 architectures = [
-    # [264, 264, 1],
-    # [264, 264, 264, 1],
+    [264, 264, 1],
+    [264, 264, 264, 1],
     [512, 512, 1],
     [512, 512, 512, 1]
 ]
@@ -322,10 +322,12 @@ def sv_pinn_loss(residual_interior, phi_samples, boundary_residual=None, lam=0.0
 #    Dirichlet em (0, 1)^2 com os menores autovalores lambda_{k1, k2} = pi^2 * (k1^2 + k2^2)
 #    dentre k1, k2 <= 64 (Sec. 6 / Table A.8).
 #
-#    MLP MODIFICADA (Sec. 4.1 do paper / Eq. 4.1), com conexoes residuais
-#    multiplicativas alimentadas pelas características DAFF:
-#    U(x) = sigma(W1 phi_I(x) + b1), V(x) = sigma(W2 phi_I(x) + b2),
+#    MLP MODIFICADA SEM VIÉS (Sec. 4.1 / Eq. 4.1 + DAFF sem bias), com conexoes
+#    residuais multiplicativas alimentadas pelas características DAFF:
+#    U(x) = sigma(W1 phi_I(x)), V(x) = sigma(W2 phi_I(x)),
 #    g^(l) = f^(l) * U + (1 - f^(l)) * V a cada camada oculta.
+#    Sem bias e com sigma(0) = 0 (tanh), u_theta(x, y) = 0 em todo dOmega por
+#    construção (hard constraint), eliminando o termo L_b da função objetivo.
 #
 #    Aqui devolvemos os RESÍDUOS BRUTOS, pois a perda SV-PINN (Eq. 4.4)
 #    precisa do resíduo ponderado pelas funções de teste, não do seu MSE.
@@ -377,18 +379,16 @@ def daff_encoding(xy, k_pairs=DAFF_K_PAIRS):
 def init_mlp_params(key, width, dtype=jnp.float64):
     """width = [d_in, r, r, ..., r, 1] (mesma largura r em todas as camadas
     ocultas). Retorna [encode] + [camada_1, ..., camada_K, saida], onde
-    'encode' guarda os pesos de U e V (Eq. 4.1)."""
+    'encode' guarda os pesos de U e V (Eq. 4.1), sem termos de viés (bias)
+    para garantir u|_dOmega = 0 de forma hard via DAFF + tanh."""
     initializer = jax.nn.initializers.glorot_normal()
-    keys = jax.random.split(key, 4 + (len(width) - 1))
+    keys = jax.random.split(key, 2 + (len(width) - 1))
     WU = initializer(keys[0], (width[0], width[1]), dtype)
-    BU = initializer(keys[1], (1, width[1]), dtype)
-    WV = initializer(keys[2], (width[0], width[1]), dtype)
-    BV = initializer(keys[3], (1, width[1]), dtype)
-    params = [{'WU': WU, 'BU': BU, 'WV': WV, 'BV': BV}]
-    for k, lin, lout in zip(keys[4:], width[:-1], width[1:]):
+    WV = initializer(keys[1], (width[0], width[1]), dtype)
+    params = [{'WU': WU, 'WV': WV}]
+    for k, lin, lout in zip(keys[2:], width[:-1], width[1:]):
         W = initializer(k, (lin, lout), dtype)
-        B = initializer(k, (1, lout), dtype)
-        params.append({'W': W, 'B': B})
+        params.append({'W': W})
     return params
 
 
@@ -396,13 +396,13 @@ def init_mlp_params(key, width, dtype=jnp.float64):
 def forward(xy, params):
     xy = daff_encoding(xy)
     encode, *hidden, output = params
-    U = activation_function(xy @ encode['WU'] + encode['BU'])
-    V = activation_function(xy @ encode['WV'] + encode['BV'])
+    U = activation_function(xy @ encode['WU'])
+    V = activation_function(xy @ encode['WV'])
     x = xy
     for layer in hidden:
-        f = activation_function(x @ layer['W'] + layer['B'])
+        f = activation_function(x @ layer['W'])
         x = f * U + (1 - f) * V
-    return x @ output['W'] + output['B']
+    return x @ output['W']
 
 
 def u_net(x, y, params):
@@ -496,39 +496,10 @@ def generate_boundary_points(n_g, key):
 
 
 # ==========================================
-# 6a. CALIBRAÇÃO DE TAU (Eq. 6.1)
-#    tau^2 = L_b(theta_0) / L_{1,Phi^(n)}(theta_0), com lambda = 1
-#    (equilibra os dois termos da perda na inicialização; Phi_tau = tau * Phi_{tau=1}
-#    e' linear em tau (Eq. 3.2/4.6), entao basta reescalar phi_samples_tau1)
-# ==========================================
-def calibrate_tau(params0, xy_grid, phi_samples_tau1, xy_x0, xy_x1, xy_y0, xy_y1):
-    R0 = residual_interior(params0, xy_grid)
-    L1_phi0 = sv_pinn_norm_squared(R0, phi_samples_tau1)
-    Rb0 = boundary_residual(params0, xy_x0, xy_x1, xy_y0, xy_y1)
-    Lb0 = jnp.mean(Rb0 ** 2)
-    tau2 = Lb0 / L1_phi0
-    return jnp.sqrt(tau2)
-
-
-# ==========================================
-# 6b. CALIBRAÇÃO (E ATUALIZAÇÃO) DE LAMBDA — MANTIDO COMO ESTAVA
-#    lambda = L_Phi(theta) / L_b(theta)
-#    (equilibra os dois termos da perda (Eq. 4.5) nos parametros atuais;
-#    recalculado periodicamente ao longo do treinamento, acompanhando theta)
-# ==========================================
-def compute_lambda(params, xy_grid, phi_samples, xy_x0, xy_x1, xy_y0, xy_y1, eps=1e-10):
-    """eps evita divisao por L_b quase-zero (observado a levar lambda a
-    explodir e o treinamento a divergir quando o contorno ja' esta' bem
-    ajustado mas o interior ainda nao)."""
-    R = residual_interior(params, xy_grid)
-    L_phi = sv_pinn_norm_squared(R, phi_samples)
-    Rb = boundary_residual(params, xy_x0, xy_x1, xy_y0, xy_y1)
-    L_b = jnp.mean(Rb ** 2)
-    return 2 * (L_phi / (L_b + eps))
-
-
-# ==========================================
-# 7. TREINAMENTO DAS SV-PINNs (SOMENTE L-BFGS, SEM ADAM)
+# 6. TREINAMENTO DAS SV-PINNs (SOMENTE L-BFGS, OBJETIVO ÚNICO SEM L_b)
+#    Como as DAFFs sem bias + tanh garantem u_theta|_dOmega = 0 por construção,
+#    não há termo de penalidade de contorno L_b nem calibração de tau/lambda:
+#    o fator tau^2 cancela exatamente na normalização por loss0 = L_Phi(theta_0).
 # ==========================================
 
 main_key = jax.random.PRNGKey(42)
@@ -566,35 +537,27 @@ for arch in architectures:
     _, unflatten_fn = jax.flatten_util.ravel_pytree(dummy_params)
 
     @jax.jit
-    def raw_objective_lbfgs(p_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, lam):
-        # A avaliacao da métrica L2 (que consome muito tempo) foi removida do objetivo.
+    def raw_objective_lbfgs(p_flat, phi_samples_run):
+        # Objetivo único: apenas o resíduo no interior via norma SV-PINN (hard BC via DAFF sem bias).
         params = unflatten_fn(p_flat)
         R = residual_interior(params, xy_grid)
-        Rb = boundary_residual(params, xy_x0, xy_x1, xy_y0, xy_y1)
-        L_phi = sv_pinn_norm_squared(R, phi_samples_run)
-        L_b = jnp.mean(Rb ** 2)
-        return L_phi + lam * L_b
+        return sv_pinn_norm_squared(R, phi_samples_run)
 
     @jax.jit
-    def objective_lbfgs(p_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, lam, loss0):
+    def objective_lbfgs(p_flat, phi_samples_run, loss0):
         # Normaliza pelo valor inicial L(theta_0) para manter os gradientes e a line search bem condicionados
-        return raw_objective_lbfgs(p_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, lam) / loss0
+        return raw_objective_lbfgs(p_flat, phi_samples_run) / loss0
 
-    # lambda e' fixado no inicio de cada run (lambda = L_Phi(theta_0) / L_b(theta_0))
-    # e mantido constante durante todo o treinamento; o L-BFGS roda uma unica vez
-    # por lbfgs_maxiter passos (sem recalibracao de lambda).
     lbfgs = jaxopt.LBFGS(fun=objective_lbfgs, maxiter=lbfgs_maxiter,
                          history_size=200, tol=1e-12)
 
     # ---------------------------------------------------------
     # Roda o L-BFGS em blocos apenas para registrar a trajetoria (erro L2,
-    # MSE do interior e perdas de contorno a cada 100 passos); lambda permanece fixo.
+    # MSE do interior e verificação das perdas de contorno a cada 100 passos).
     # ---------------------------------------------------------
     @jax.jit
-    def lbfgs_segment_with_trajectory(p_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, lam, loss0):
-        state = lbfgs.init_state(p_flat, phi_samples_run=phi_samples_run,
-                                 xy_x0=xy_x0, xy_x1=xy_x1, xy_y0=xy_y0, xy_y1=xy_y1,
-                                 lam=lam, loss0=loss0)
+    def lbfgs_segment_with_trajectory(p_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, loss0):
+        state = lbfgs.init_state(p_flat, phi_samples_run=phi_samples_run, loss0=loss0)
 
         eval_freq = 100
         num_blocks = lbfgs_maxiter // eval_freq
@@ -607,9 +570,7 @@ for arch in architectures:
                 p_in, s_in = val
                 p_out, s_out = lbfgs.update(p_in, s_in,
                                             phi_samples_run=phi_samples_run,
-                                            xy_x0=xy_x0, xy_x1=xy_x1,
-                                            xy_y0=xy_y0, xy_y1=xy_y1,
-                                            lam=lam, loss0=loss0)
+                                            loss0=loss0)
                 return p_out, s_out
 
             p_next, s_next = jax.lax.fori_loop(0, eval_freq, inner_step, (p, s))
@@ -619,7 +580,7 @@ for arch in architectures:
             u_nn = forward(xy_points_gt, params_).reshape(X_mesh_gt.shape)
             l2_err = jnp.linalg.norm(u_nn - U_true_gt) / jnp.linalg.norm(U_true_gt)
 
-            # MSE residual do interior (EDP) e de cada condicao de contorno
+            # MSE residual do interior (EDP) e de cada condicao de contorno (apenas monitoramento)
             r_int = residual_interior(params_, xy_grid)
             interior_mse = jnp.mean(r_int ** 2)
             bc_x0, bc_x1, bc_y0, bc_y1 = compute_boundary_losses(params_, xy_x0, xy_x1, xy_y0, xy_y1)
@@ -637,33 +598,25 @@ for arch in architectures:
     for run in range(num_runs):
         print(f"\n--- Run {run + 1}/{num_runs} ---")
 
-        # 1. Inicializar parâmetros
+        # 1. Inicializar parâmetros (sem bias)
         run_key = jax.random.fold_in(main_key, run)
         params = init_mlp_params(run_key, layer_dims, dtype=jnp.float64)
         params_flat, _ = jax.flatten_util.ravel_pytree(params)
 
-        # 2. Amostrar as N funções teste e os pontos de contorno
+        # 2. Amostrar as N funções teste (tau=1.0) e os pontos de contorno (apenas para monitoramento)
         run_key, sub_phi, sub_bc = jax.random.split(run_key, 3)
-        phi_samples_tau1 = sample_test_functions(sub_phi, n=n_colloc, d=2, N=N_test_functions, tau=1.0)
+        phi_samples_run = sample_test_functions(sub_phi, n=n_colloc, d=2, N=N_test_functions, tau=1.0)
         xy_x0, xy_x1, xy_y0, xy_y1 = generate_boundary_points(n_g_boundary, sub_bc)
 
-        # 3. Calibrar tau
-        tau_run = calibrate_tau(params, xy_grid, phi_samples_tau1, xy_x0, xy_x1, xy_y0, xy_y1)
-        phi_samples_run = tau_run * phi_samples_tau1
+        # 3. Valor inicial da perda para normalizar a função objetivo (L(theta_0) -> 1.0)
+        loss0 = raw_objective_lbfgs(params_flat, phi_samples_run)
 
-        # 4. Lambda fixo: lambda = L_Phi(theta_0) / L_b(theta_0), calculado uma unica
-        #    vez a partir dos parametros iniciais e mantido constante durante o treino.
-        lam = compute_lambda(params, xy_grid, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1)
-
-        # Valor inicial da perda para normalizar a função objetivo (L(theta_0) -> 1.0)
-        loss0 = raw_objective_lbfgs(params_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, lam)
-
-        # 5. Otimização via L-BFGS, de uma unica vez, por lbfgs_maxiter passos (lambda fixo)
+        # 4. Otimização via L-BFGS, de uma unica vez, por lbfgs_maxiter passos (objetivo único)
         t_start_lbfgs = time.perf_counter()
 
         (params_flat, state, run_loss_traj, run_l2_traj, run_interior_mse_traj,
          run_bc_x0_traj, run_bc_x1_traj, run_bc_y0_traj, run_bc_y1_traj) = lbfgs_segment_with_trajectory(
-            params_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, lam, loss0)
+            params_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, loss0)
         run_loss_traj = np.asarray(run_loss_traj)
         run_l2_traj = np.asarray(run_l2_traj)
         run_interior_mse_traj = np.asarray(run_interior_mse_traj)
@@ -674,7 +627,7 @@ for arch in architectures:
 
         params = unflatten_fn(params_flat)
         loss_lbfgs = objective_lbfgs(
-            params_flat, phi_samples_run, xy_x0, xy_x1, xy_y0, xy_y1, lam, loss0
+            params_flat, phi_samples_run, loss0
         ).block_until_ready()
         t_lbfgs = time.perf_counter() - t_start_lbfgs
 
@@ -687,8 +640,7 @@ for arch in architectures:
         bc_y1_runs.append(run_bc_y1_traj)
 
         acc_train_lbfgs += t_lbfgs
-        print(f"L-BFGS concluído em {t_lbfgs:.2f}s | tau = {float(tau_run):.4e} | "
-              f"lambda (fixo) = {float(lam):.4e} | Loss0 = {float(loss0):.4e} | Loss (norm): {loss_lbfgs:.8e}")
+        print(f"L-BFGS concluído em {t_lbfgs:.2f}s | Loss0 = {float(loss0):.4e} | Loss (norm): {loss_lbfgs:.8e}")
         print(f"  MSE residual do interior: {float(run_interior_mse_traj[-1]):.6e}")
         print_boundary_losses(params, xy_x0, xy_x1, xy_y0, xy_y1)
 
