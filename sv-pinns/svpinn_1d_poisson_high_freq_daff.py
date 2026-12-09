@@ -291,11 +291,13 @@ def daff_encoding(x, n_daff=n_daff):
 
 @jax.jit
 def forward(x, params):
+    """MLP sem termos de viés (bias): com DAFF + tanh(0) = 0, garante
+    u_theta(0) = u_theta(1) = 0 por construção (hard constraint)."""
     x = daff_encoding(x, n_daff=n_daff)
     *hidden, output = params
     for layer in hidden:
-        x = activation_function(x @ layer['W'] + layer['B'])
-    return x @ output['W'] + output['B']
+        x = activation_function(x @ layer['W'])
+    return x @ output['W']
 
 
 def laplacian(f, argnum=0):
@@ -342,21 +344,9 @@ def print_boundary_losses(params):
 
 
 # ==========================================
-# 6. CALIBRAÇÃO (E ATUALIZAÇÃO) DE LAMBDA PARA CONTORNO
-#    lambda = L_Phi(theta) / L_b(theta)
-#    (equilibra os dois termos da perda (Eq. 4.5) nos parametros atuais;
-#    recalculado periodicamente ao longo do treinamento, acompanhando theta)
-# ==========================================
-def compute_lambda(params, x_grid, phi_samples, eps=1e-10):
-    """eps evita divisao por L_b quase-zero"""
-    R = residual_interior(params, x_grid)
-    L_phi = sv_pinn_norm_squared(R, phi_samples)
-    L_b = jnp.mean(boundary_residual(params) ** 2)
-    return 2 * (L_phi / (L_b + eps))
-
-
-# ==========================================
-# 7. TREINAMENTO DAS SV-PINNs (SOMENTE L-BFGS, SEM ADAM)
+# 6. TREINAMENTO DAS SV-PINNs (SOMENTE L-BFGS, OBJETIVO ÚNICO SEM L_b)
+#    Como as DAFFs sem bias + tanh garantem u_theta(0) = u_theta(1) = 0 por
+#    construção, não há termo de penalidade de contorno L_b nem lambda.
 # ==========================================
 
 main_key = jax.random.PRNGKey(42)
@@ -385,34 +375,28 @@ for arch in architectures:
     Y_nn_final = None
     params_final_flat = None
 
-    # Inicializador auxiliar apenas para obter a função unflatten (estrutura fixa por arquitetura)
+    # Inicializador auxiliar apenas para obter a função unflatten (estrutura fixa por arquitetura, sem bias)
     initializer = jax.nn.initializers.glorot_normal()
     dummy_key = jax.random.split(main_key, len(layer_dims) - 1)
     dummy_params = []
     for k, lin, lout in zip(dummy_key, layer_dims[:-1], layer_dims[1:]):
-        dummy_params.append({'W': jnp.zeros((lin, lout)), 'B': jnp.zeros((1, lout))})
+        dummy_params.append({'W': jnp.zeros((lin, lout))})
 
     _, unflatten_fn = jax.flatten_util.ravel_pytree(dummy_params)
 
     @jax.jit
-    def objective_lbfgs(p_flat, phi_samples_run, lam):
-        # Eq. (4.5)
+    def objective_lbfgs(p_flat, phi_samples_run):
+        # Objetivo único: apenas o resíduo no interior via norma SV-PINN (hard BC via DAFF sem bias).
         params = unflatten_fn(p_flat)
         R = residual_interior(params, x_grid)
-        Rb = boundary_residual(params)
-        L_phi = sv_pinn_norm_squared(R, phi_samples_run)
-        L_b = jnp.mean(Rb ** 2)
-        return L_phi + (2 * lam) * L_b
+        return sv_pinn_norm_squared(R, phi_samples_run)
 
-    # lambda e' fixado no inicio de cada run (lambda = L_Phi(theta_0) / L_b(theta_0))
-    # e mantido constante durante todo o treinamento; o L-BFGS roda uma unica vez
-    # por lbfgs_maxiter passos (sem recalibracao de lambda).
     lbfgs = jaxopt.LBFGS(fun=objective_lbfgs, maxiter=lbfgs_maxiter, history_size=200, tol=1e-12)
 
-    # Captura o erro L2, MSE do interior e perdas de contorno a cada 10 passos.
+    # Captura o erro L2, MSE do interior e verificação das perdas de contorno a cada eval_freq passos.
     @jax.jit
-    def lbfgs_segment_with_trajectory(p_flat, phi_samples_run, lam):
-        init_state = lbfgs.init_state(p_flat, phi_samples_run=phi_samples_run, lam=lam)
+    def lbfgs_segment_with_trajectory(p_flat, phi_samples_run):
+        init_state = lbfgs.init_state(p_flat, phi_samples_run=phi_samples_run)
 
         # Reduz o tamanho do scan para iterar sobre blocos de passos
         num_blocks = lbfgs_maxiter // eval_freq
@@ -420,20 +404,20 @@ for arch in architectures:
         def block_fn(carry, _):
             p, state = carry
 
-            # Loop interno: executa 10 iteracoes apenas atualizando os pesos (sem inferencia)
+            # Loop interno: executa eval_freq iteracoes apenas atualizando os pesos (sem inferencia)
             def inner_step(i, val):
                 p_in, state_in = val
-                p_out, state_out = lbfgs.update(p_in, state_in, phi_samples_run=phi_samples_run, lam=lam)
+                p_out, state_out = lbfgs.update(p_in, state_in, phi_samples_run=phi_samples_run)
                 return p_out, state_out
 
             p_next, state_next = jax.lax.fori_loop(0, eval_freq, inner_step, (p, state))
 
-            # Avaliacao: ocorre apenas 1x ao final do bloco de 10 passos
+            # Avaliacao: ocorre apenas 1x ao final do bloco de passos
             params_ = unflatten_fn(p_next)
             Y_nn_step = forward(X_test, params_)
             l2_err = jnp.linalg.norm(Y_nn_step - Y_test) / jnp.linalg.norm(Y_test)
 
-            # MSE residual do interior (EDP) e de cada condicao de contorno
+            # MSE residual do interior (EDP) e de cada condicao de contorno (apenas monitoramento)
             r_int = residual_interior(params_, x_grid)
             interior_mse = jnp.mean(r_int ** 2)
             bc_x0, bc_x1 = compute_boundary_losses(params_)
@@ -449,14 +433,13 @@ for arch in architectures:
     for run in range(num_runs):
         print(f"\n--- Run {run + 1}/{num_runs} ---")
 
-        # 1. Inicializar parâmetros com uma semente diferente por run
+        # 1. Inicializar parâmetros com uma semente diferente por run (sem bias)
         run_key = jax.random.fold_in(main_key, run)
         layer_keys = jax.random.split(run_key, len(layer_dims) - 1)
         params = []
         for k, lin, lout in zip(layer_keys, layer_dims[:-1], layer_dims[1:]):
             W = initializer(k, (lin, lout), jnp.float64)
-            B = initializer(k, (1, lout), jnp.float64)
-            params.append({'W': W, 'B': B})
+            params.append({'W': W})
 
         params_flat, _ = jax.flatten_util.ravel_pytree(params)
 
@@ -464,19 +447,15 @@ for arch in architectures:
         run_key, sub = jax.random.split(run_key)
         phi_samples_run = sample_test_functions(sub, n=n_colloc, d=1, N=N_test_functions, tau=tau)
 
-        # 3. Lambda fixo: lambda = L_Phi(theta_0) / L_b(theta_0), calculado uma unica
-        #    vez a partir dos parametros iniciais e mantido constante durante o treino.
-        lam = compute_lambda(params, x_grid, phi_samples_run)
-
-        # 4. Otimização via L-BFGS, de uma unica vez, por lbfgs_maxiter passos (lambda fixo)
+        # 3. Otimização via L-BFGS, de uma unica vez, por lbfgs_maxiter passos (objetivo único)
         t_start_lbfgs = time.perf_counter()
         (
             params_flat, state, loss_traj_run, err_traj_run,
             interior_mse_traj_run, bc_x0_traj_run, bc_x1_traj_run
-        ) = lbfgs_segment_with_trajectory(params_flat, phi_samples_run, lam)
+        ) = lbfgs_segment_with_trajectory(params_flat, phi_samples_run)
         params = unflatten_fn(params_flat)
 
-        loss_lbfgs = objective_lbfgs(params_flat, phi_samples_run, lam).block_until_ready()
+        loss_lbfgs = objective_lbfgs(params_flat, phi_samples_run).block_until_ready()
         t_lbfgs = time.perf_counter() - t_start_lbfgs
 
         loss_trajectory_run = np.asarray(loss_traj_run)       # (lbfgs_maxiter // eval_freq,)
@@ -492,7 +471,7 @@ for arch in architectures:
         bc_x1_runs.append(run_bc_x1_traj)
 
         acc_train_lbfgs += t_lbfgs
-        print(f"L-BFGS concluído em {t_lbfgs:.2f}s | lambda (fixo) = {float(lam):.4e} | Loss: {loss_lbfgs:.8e}")
+        print(f"L-BFGS concluído em {t_lbfgs:.2f}s | Loss: {loss_lbfgs:.8e}")
         print(f"  MSE residual do interior: {float(run_interior_mse_traj[-1]):.6e}")
         print_boundary_losses(params)
 

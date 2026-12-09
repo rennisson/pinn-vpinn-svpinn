@@ -26,9 +26,8 @@ partes desaparece:
     R_k^(2) = -(u_x,  v_k')_(0,1)           (uma IBP)
     F_k     =  (f, v_k)_(0,1)
 
-    L_R = (1/K) sum_k (R_k - F_k)^2
-    L_b = (1/2) [ (u_NN(0)-g)^2 + (u_NN(1)-h)^2 ]
-    L   = L_R + tau * L_b
+    L = L_R = (1/K) sum_k (R_k - F_k)^2  (objetivo unico; u(0)=u(1)=0
+                                          imposto de forma hard via DAFF sem bias + tanh)
 
 O erro L2 relativo (avaliacao e curva de treino) e calculado contra o
 ground truth gerado por `fem/ground_truth_poisson_1d_high_freq.py`
@@ -54,20 +53,22 @@ os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 activation_function = jax.nn.tanh
 
 # Parâmetro de frequência da EDP (Eq. 6.3)
-a = 1
+a = 300
 
-K_TEST_FUNCTIONS = 60
-Q_QUADRATURE = 100
+K_TEST_FUNCTIONS = 512
+Q_QUADRATURE = 2048
 NUM_STEPS = 5000
 EVAL_FREQ = 20
-NUM_RUNS = 5
+NUM_RUNS = 3
 HIDDEN_LAYER_CONFIGS = [2, 3]
 
 NEURONS_PER_LAYER = [264, 512]
 # Nao usada para treinar (L-BFGS nao tem taxa de aprendizagem fixa);
 # mantida apenas para preservar a estrutura do JSON de saida ("dados_...").
 LEARNING_RATE = 1e-3
-TAU_VPINN = 10.0
+# Peso da penalidade de contorno: 0.0 pois u(0)=u(1)=0 e' imposto de forma
+# hard via DAFF sem bias + tanh (mantido apenas no JSON de saida).
+TAU_VPINN = 0.0
 
 LBFGS_HISTORY_SIZE = 200
 LBFGS_TOL = 1e-12
@@ -188,14 +189,14 @@ def daff_encoding(x, n_daff=n_daff):
 
 
 def init_mlp_params(key, widths, dtype=jnp.float64):
-    """widths = [n_in, n_hidden_1, ..., n_hidden_L, n_out]."""
+    """widths = [n_in, n_hidden_1, ..., n_hidden_L, n_out], sem termos de vies
+    (bias) para garantir u(0) = u(1) = 0 de forma hard via DAFF + tanh."""
     initializer = jax.nn.initializers.glorot_normal()
     keys = random.split(key, len(widths) - 1)
     params = []
     for k, lin, lout in zip(keys, widths[:-1], widths[1:]):
         W = initializer(k, (lin, lout), dtype)
-        B = initializer(k, (1, lout), dtype)
-        params.append({"W": W, "B": B})
+        params.append({"W": W})
     return params
 
 
@@ -205,8 +206,8 @@ def forward(x, params):
     x = daff_encoding(x, n_daff=n_daff)
     *hidden, output = params
     for layer in hidden:
-        x = activation_function(x @ layer["W"] + layer["B"])
-    return x @ output["W"] + output["B"]
+        x = activation_function(x @ layer["W"])
+    return x @ output["W"]
 
 
 def u_scalar(x, params):
@@ -256,26 +257,22 @@ def compute_interior_mse(params, x_q, f_q):
     return jnp.mean((uxx_q - f_q) ** 2)
 
 
-def vpinn_loss_R1(params, x_q, w_q_phys, V, F, tau, g, h):
+def vpinn_loss_R1(params, x_q, w_q_phys, V, F):
     """L^(1): R_k^(1) = sum_q W_q u_xx(x_q) v_k(x_q) (sem IBP). Sinal
-    positivo pois a EDO e u''=f (nao -u''=f, como no Example 5.1)."""
+    positivo pois a EDO e u''=f (nao -u''=f, como no Example 5.1).
+    Objetivo único (sem L_b): hard BC garantida por DAFF sem bias + tanh."""
     uxx_q = jax.vmap(u_xx_scalar, in_axes=(0, None))(x_q, params)
     R = jnp.einsum("q,q,qk->k", w_q_phys, uxx_q, V)
-    L_R = jnp.mean((R - F) ** 2)
-    bc_x0, bc_x1 = compute_boundary_losses(params, g=g, h=h)
-    L_b = 0.5 * (bc_x0 + bc_x1)
-    return L_R + tau * L_b
+    return jnp.mean((R - F) ** 2)
 
 
-def vpinn_loss_R2(params, x_q, w_q_phys, Vx_phys, F, tau, g, h):
+def vpinn_loss_R2(params, x_q, w_q_phys, Vx_phys, F):
     """L^(2): R_k^(2) = -sum_q W_q u_x(x_q) v_k'(x_q) (uma IBP; o termo
-    de contorno se anula pois v_k(0)=v_k(1)=0)."""
+    de contorno se anula pois v_k(0)=v_k(1)=0).
+    Objetivo único (sem L_b): hard BC garantida por DAFF sem bias + tanh."""
     ux_q = jax.vmap(u_x_scalar, in_axes=(0, None))(x_q, params)
     R = -jnp.einsum("q,q,qk->k", w_q_phys, ux_q, Vx_phys)
-    L_R = jnp.mean((R - F) ** 2)
-    bc_x0, bc_x1 = compute_boundary_losses(params, g=g, h=h)
-    L_b = 0.5 * (bc_x0 + bc_x1)
-    return L_R + tau * L_b
+    return jnp.mean((R - F) ** 2)
 
 
 # ==========================================
@@ -380,8 +377,8 @@ for L in HIDDEN_LAYER_CONFIGS:
         layer_dims = [n_daff] + [NEURONS] * L + [1]  # primeira camada recebe as `n_daff` características DAFF
 
         methods = {
-            "R1": lambda p: vpinn_loss_R1(p, x_q, w_q_phys, V, F, TAU_VPINN, g, h),
-            "R2": lambda p: vpinn_loss_R2(p, x_q, w_q_phys, Vx_phys, F, TAU_VPINN, g, h),
+            "R1": lambda p: vpinn_loss_R1(p, x_q, w_q_phys, V, F),
+            # "R2": lambda p: vpinn_loss_R2(p, x_q, w_q_phys, Vx_phys, F),
         }
 
         for method_tag, loss_builder in methods.items():
